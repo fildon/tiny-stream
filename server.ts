@@ -1,5 +1,6 @@
 import express from "express";
 import https from "https";
+import { X509Certificate } from "crypto";
 import fs from "fs";
 import { WebSocketServer, WebSocket } from "ws";
 import path from "path";
@@ -23,19 +24,26 @@ interface SocketMeta {
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
 
-function getLocalIPs(): string[] {
-  const nets = os.networkInterfaces();
-  const ips: string[] = [];
-  for (const iface of Object.values(nets)) {
+// VPN tunnels and virtual bridges: other devices on the LAN can't reach these
+const VIRTUAL_IFACE =
+  /^(utun|tun|tap|ppp|ipsec|wg|tailscale|zt|feth|bridge|vmnet|docker|br-|veth)/i;
+
+function getLocalIPs(): { lan: string[]; virtual: string[] } {
+  const lan: string[] = [];
+  const virtual: string[] = [];
+  for (const [name, iface] of Object.entries(os.networkInterfaces())) {
     if (!iface) continue;
     for (const cfg of iface) {
-      if (cfg.family === "IPv4" && !cfg.internal) ips.push(cfg.address);
+      if (cfg.family !== "IPv4" || cfg.internal) continue;
+      (VIRTUAL_IFACE.test(name) ? virtual : lan).push(cfg.address);
     }
   }
-  return ips;
+  return { lan, virtual };
 }
 
-const localIPs = getLocalIPs();
+const { lan: lanIPs, virtual: virtualIPs } = getLocalIPs();
+// LAN addresses first: the first entry is used for the QR code
+const localIPs = [...lanIPs, ...virtualIPs];
 
 function getNetworkUrl(port: number | string): string {
   if (localIPs.length > 0) return `https://${localIPs[0]}:${port}`;
@@ -53,12 +61,26 @@ const CERT_DIR = path.join(__dirname, ".certs");
 const CERT_PATH = path.join(CERT_DIR, "cert.pem");
 const KEY_PATH = path.join(CERT_DIR, "key.pem");
 
+// Only LAN addresses count, so toggling a VPN doesn't trigger a new certificate
+function certCoversLanIPs(cert: Buffer): boolean {
+  try {
+    const x509 = new X509Certificate(cert);
+    return lanIPs.every((ip) => x509.checkIP(ip) !== undefined);
+  } catch {
+    return false;
+  }
+}
+
 async function ensureCerts(): Promise<{
   cert: string | Buffer;
   key: string | Buffer;
 }> {
   if (fs.existsSync(CERT_PATH) && fs.existsSync(KEY_PATH)) {
-    return { cert: fs.readFileSync(CERT_PATH), key: fs.readFileSync(KEY_PATH) };
+    const cert = fs.readFileSync(CERT_PATH);
+    if (certCoversLanIPs(cert)) {
+      return { cert, key: fs.readFileSync(KEY_PATH) };
+    }
+    console.log("  Local IP not covered by existing certificate.");
   }
 
   console.log("  Generating self-signed certificate…");
